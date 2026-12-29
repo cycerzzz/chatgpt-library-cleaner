@@ -53,7 +53,7 @@ export const TASK_LIMITS = Object.freeze({
   /** Maximum retry attempts allowed per individual deletion request */
   MAX_RETRIES_PER_TASK: 6,
   /** Maximum batch size of concurrent deletion promises allowed in flight */
-  MAX_CONCURRENT_DELETIONS: 30,
+  MAX_CONCURRENT_DELETIONS: 5,
   /** Exponential backoff multiplier factor */
   BACKOFF_MULTIPLIER: 2.0,
   /** Random jitter factor applied to backoff delays to prevent synchronized retries */

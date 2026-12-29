@@ -25,6 +25,9 @@ class StatusCard {
   /** @type {(() => void)[]} */
   #cleanupTasks = [];
 
+  /** @type {string|null} */
+  #lastStatusMessage = null;
+
   /**
    * Mounts the status card inside the provided parent element.
    * @param {Element} parent - Parent container.
@@ -86,7 +89,12 @@ class StatusCard {
   #subscribeToEvents() {
     this.#cleanupTasks.push(
       eventBus.on(SYSTEM_EVENTS.STATE_CHANGED, () => this.#updateDisplay()),
-      eventBus.on(SYSTEM_EVENTS.TASK_PROGRESS, () => this.#updateDisplay())
+      eventBus.on(SYSTEM_EVENTS.TASK_PROGRESS, (payload) => {
+        if (payload && typeof payload.statusMessage === 'string') {
+          this.#lastStatusMessage = payload.statusMessage;
+        }
+        this.#updateDisplay();
+      })
     );
   }
 
@@ -103,7 +111,9 @@ class StatusCard {
     }
 
     // 2. Update Execution Status
-    this.#statusText.textContent = `Status: ${state.executionState}`;
+    this.#statusText.textContent = this.#lastStatusMessage
+      ? this.#lastStatusMessage
+      : `Status: ${state.executionState}`;
     
     switch (state.executionState) {
       case 'RUNNING':

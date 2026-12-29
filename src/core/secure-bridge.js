@@ -61,7 +61,7 @@ class SecureBridge {
   #handleWindowMessage(event) {
     // 1. Enforce strict origin domain check if required by feature flags
     if (FEATURE_FLAGS.STRICT_ORIGIN_CHECK) {
-      if (!event.origin.includes('chatgpt.com')) {
+      if (event.origin !== 'https://chatgpt.com') {
         return;
       }
     }

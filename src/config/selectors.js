@@ -91,8 +91,8 @@ export const TARGET_ATTRIBUTES = Object.freeze({
  * @readonly
  */
 export const ROUTE_PATTERNS = Object.freeze({
-  /** Matches library routes (e.g. /library or /gpts/library) */
-  LIBRARY_PAGE: /\/(gpts\/)?library(\/)?$/i,
+  /** Matches ChatGPT Space and legacy Library routes (/space, /space/*, /library, /gpts/library) */
+  LIBRARY_PAGE: /^\/(?:(?:gpts\/)?library|space)(?:\/.*)?$/i,
   /** Matches specific chat routes (e.g. /c/uuid-1234) */
   CHAT_PAGE: /\/c\/([a-f0-9-]{36})/i
 });

@@ -137,6 +137,12 @@ class OverlayPanel {
       styles: { display: 'none' }
     });
 
+    this.diagBtn = createElement('button', {
+      className: UI_CLASSES.BTN_SECONDARY,
+      textContent: 'Diag',
+      attributes: { title: 'Inspect Space/Library API and DOM' }
+    });
+
     this.#cleanupTasks.push(
       addSafeEventListener(this.startBtn, 'click', () => {
         const state = stateStore.getState().executionState;
@@ -156,9 +162,14 @@ class OverlayPanel {
       addSafeEventListener(this.cancelBtn, 'click', () => deletionEngine.cancelCleaning())
     );
 
+    this.#cleanupTasks.push(
+      addSafeEventListener(this.diagBtn, 'click', () => deletionEngine.runDiagnostics())
+    );
+
     footer.appendChild(this.startBtn);
     footer.appendChild(this.pauseBtn);
     footer.appendChild(this.cancelBtn);
+    footer.appendChild(this.diagBtn);
 
     return footer;
   }

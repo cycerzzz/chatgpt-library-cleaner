@@ -48,7 +48,10 @@ export function createElement(tagName, options = {}) {
   if (options.styles && typeof options.styles === 'object') {
     for (const [prop, val] of Object.entries(options.styles)) {
       if (val !== undefined && val !== null) {
-        element.style.setProperty(prop, String(val));
+        const cssProp = prop.startsWith('--')
+          ? prop
+          : prop.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
+        element.style.setProperty(cssProp, String(val));
       }
     }
   }

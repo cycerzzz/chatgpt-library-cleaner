@@ -7,18 +7,24 @@
  */
 
 import { storageService } from './storage-service.js';
+import { memoryStore } from './memory-store.js';
+import { rateLimiter } from './rate-limiter.js';
 import { stateStore, EXECUTION_STATES } from '../core/state-store.js';
 import { eventBus, SYSTEM_EVENTS } from '../core/event-bus.js';
 import { secureBridge } from '../core/secure-bridge.js';
 import { MESSAGE_ACTIONS, MESSAGE_DIRECTIONS } from '../core/message-types.js';
 import { TASK_LIMITS, DELAYS } from '../config/timings.js';
+import { ROUTE_PATTERNS } from '../config/selectors.js';
+import { UI_ELEMENT_IDS } from '../config/ui-constants.js';
 import { isElementVisible } from '../utils/dom-utils.js';
 import { sleep, pollUntil } from '../utils/async-utils.js';
 import { STORAGE_KEYS } from '../config/storage-keys.js';
 import { logger } from '../core/logger.js';
 
-/** @type {string} Storage key for calibrated delete template */
-const TEMPLATE_KEY = 'vault_clean_delete_template_v1';
+/** Tab-scoped sessionStorage keys (cleared when tab closes or run stops) */
+const TEMPLATE_SESSION_KEY = 'vault_clean_delete_template_v1';
+const AUTO_RESUME_SESSION_KEY = 'vault_clean_auto_resume_v1';
+const NO_PROGRESS_SESSION_KEY = 'vault_clean_no_progress_v1';
 
 class DeletionEngine {
   /** @type {boolean} Whether a deletion cycle is currently running */
@@ -48,6 +54,85 @@ class DeletionEngine {
   /** @type {number|null} Run start timestamp */
   #startedAt = null;
 
+  /** @type {string|null} In-memory Authorization header captured during calibration */
+  #calibratedAuthHeader = null;
+
+  /** @type {Set<string>} Observed backend-api method + pathname entries (no credentials) */
+  #observedEndpoints = new Set();
+
+  recordObservedEndpoint(endpoint) {
+    if (typeof endpoint === 'string' && this.#observedEndpoints.size < 50) {
+      this.#observedEndpoints.add(endpoint);
+    }
+  }
+
+  async #ensureAuthToken() {
+    const existing = memoryStore.getAuthToken();
+    if (existing) return existing;
+    try {
+      const res = await fetch('https://chatgpt.com/api/auth/session', {
+        credentials: 'include',
+        cache: 'no-store'
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (data && typeof data.accessToken === 'string' && data.accessToken.length >= 20) {
+        memoryStore.setAuthHeaders({ authorization: `Bearer ${data.accessToken}` });
+        return data.accessToken;
+      }
+    } catch { /* ignore */ }
+    return null;
+  }
+
+  #readSessionJson(key) {
+    try {
+      const raw = sessionStorage.getItem(key);
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  #writeSessionJson(key, value) {
+    try {
+      if (value == null) sessionStorage.removeItem(key);
+      else sessionStorage.setItem(key, JSON.stringify(value));
+    } catch { /* ignore sessionStorage quota/security errors */ }
+  }
+
+  #setAutoResume(active) {
+    try {
+      if (active) sessionStorage.setItem(AUTO_RESUME_SESSION_KEY, '1');
+      else {
+        sessionStorage.removeItem(AUTO_RESUME_SESSION_KEY);
+        sessionStorage.removeItem(NO_PROGRESS_SESSION_KEY);
+      }
+    } catch { /* ignore */ }
+  }
+
+  #isAutoResumeActive() {
+    try {
+      return sessionStorage.getItem(AUTO_RESUME_SESSION_KEY) === '1';
+    } catch {
+      return false;
+    }
+  }
+
+  #getNoProgressCount() {
+    try {
+      return Number(sessionStorage.getItem(NO_PROGRESS_SESSION_KEY)) || 0;
+    } catch {
+      return this.#noProgressCycles;
+    }
+  }
+
+  #setNoProgressCount(count) {
+    this.#noProgressCycles = count;
+    try {
+      sessionStorage.setItem(NO_PROGRESS_SESSION_KEY, String(count));
+    } catch { /* ignore */ }
+  }
+
   constructor() {
     // Listen for network request captures from MAIN world
     secureBridge.onMessage((envelope) => {
@@ -71,10 +156,12 @@ class DeletionEngine {
    * @param {Element|null} bridge - The button element.
    * @returns {string} The token string or empty string.
    */
-  #extractToken(bridge) {
-    const testID = bridge?.getAttribute('data-testid') || '';
+  #extractToken(el) {
+    const testID = el?.getAttribute('data-testid') || '';
     const prefix = 'artifact-checkbox-bridge-';
-    return testID.startsWith(prefix) ? testID.slice(prefix.length) : '';
+    if (testID.startsWith(prefix)) return testID.slice(prefix.length);
+    const match = /libfile_[A-Za-z0-9_-]+/.exec(testID || el?.getAttribute('data-id') || '');
+    return match ? match[0] : '';
   }
 
   /**
@@ -82,13 +169,11 @@ class DeletionEngine {
    * @returns {string[]} Array of token strings.
    */
   #getVisibleTokens() {
-    return [
-      ...document.querySelectorAll(
-        'button[data-testid^="artifact-checkbox-bridge-libfile_"]'
-      )
-    ]
-      .map(btn => this.#extractToken(btn))
-      .filter(Boolean);
+    const nodes = [
+      ...document.querySelectorAll('button[data-testid^="artifact-checkbox-bridge-libfile_"]'),
+      ...document.querySelectorAll('[data-testid*="libfile_"], [data-id^="libfile_"]')
+    ];
+    return [...new Set(nodes.map(el => this.#extractToken(el)).filter(Boolean))];
   }
 
   /**
@@ -122,7 +207,7 @@ class DeletionEngine {
   #isLibraryPage() {
     return (
       location.origin === 'https://chatgpt.com' &&
-      location.pathname === '/library'
+      ROUTE_PATTERNS.LIBRARY_PAGE.test(location.pathname)
     );
   }
 
@@ -162,7 +247,7 @@ class DeletionEngine {
     if (!controls) return;
 
     const allButton = [...controls.querySelectorAll('button')].find(
-      btn => isElementVisible(btn) && this.#normalizedText(btn) === 'All'
+      btn => isElementVisible(btn) && /^(all|все)$/i.test(this.#normalizedText(btn))
     );
 
     if (allButton && allButton.getAttribute('aria-current') !== 'page') {
@@ -301,15 +386,15 @@ class DeletionEngine {
   #findDeleteButton() {
     const candidates = [...document.querySelectorAll('button')].filter(button => {
       if (!isElementVisible(button)) return false;
-      if (button.closest('#vault-clean-host')) return false;
+      if (button.closest(`#${UI_ELEMENT_IDS.HOST_CONTAINER}`)) return false;
       if (button.closest('[data-page-table-row-actions]')) return false;
       if (button.matches('[data-testid="confirm-delete-recall-file-button"]')) return false;
-      return /(^|\s)(delete|trash|remove)(\s|$)/i.test(this.#describe(button));
+      return /(?:^|[\s(])(delete|trash|remove|удалить|корзин\p{L}*)(?:$|[\s)])/iu.test(this.#describe(button));
     });
 
     candidates.sort((first, second) => {
-      const firstExact = /^delete(?:\s*\(\d+\))?$/i.test(this.#normalizedText(first)) ? 1 : 0;
-      const secondExact = /^delete(?:\s*\(\d+\))?$/i.test(this.#normalizedText(second)) ? 1 : 0;
+      const firstExact = /^(delete|удалить)(?:\s*\(\d+\))?$/i.test(this.#normalizedText(first)) ? 1 : 0;
+      const secondExact = /^(delete|удалить)(?:\s*\(\d+\))?$/i.test(this.#normalizedText(second)) ? 1 : 0;
       return secondExact - firstExact;
     });
 
@@ -321,15 +406,29 @@ class DeletionEngine {
    * and capturing the network request that ChatGPT makes.
    * @returns {Promise<Object>} Template data with { template, sourceFull, sourceRaw }.
    */
+  #findConfirmDeleteButton() {
+    const direct = document.querySelector('[data-testid="confirm-delete-recall-file-button"]');
+    if (direct) return direct;
+
+    const dialog = document.querySelector('[role="dialog"], [role="alertdialog"]');
+    if (!dialog) return null;
+
+    return [...dialog.querySelectorAll('button')].find(btn => {
+      if (!isElementVisible(btn)) return false;
+      return /(?:^|[\s(])(delete|remove|confirm|удалить|подтвердить|корзин\p{L}*)(?:$|[\s)])/iu.test(this.#describe(btn));
+    }) || null;
+  }
+
   async #calibrateDeleteRequest() {
     const rows = this.#getRows();
     const row = rows[0];
     if (!row) throw new Error('No visible file is available for calibration.');
 
-    const bridge = row.querySelector(
-      'button[data-testid^="artifact-checkbox-bridge-libfile_"]'
-    );
-    const sourceFull = this.#extractToken(bridge);
+    const bridge =
+      row.querySelector('button[data-testid^="artifact-checkbox-bridge-libfile_"]') ||
+      row.querySelector('[data-testid*="libfile_"]') ||
+      row.querySelector('[role="checkbox"]');
+    const sourceFull = this.#extractToken(bridge) || this.#extractToken(row);
     if (!bridge || !sourceFull) throw new Error('Could not read the calibration file ID.');
 
     const sourceRaw = sourceFull.replace(/^libfile_/, '');
@@ -337,17 +436,17 @@ class DeletionEngine {
     this.#emitStatus('Learning the current delete request...');
     this.#startCapture();
 
-    // Click the checkbox to select the file
     bridge.click();
 
-    // Wait for selection
     await pollUntil(
-      () => row.getAttribute('aria-selected') === 'true',
+      () =>
+        row.getAttribute('aria-selected') === 'true' ||
+        bridge.getAttribute('aria-checked') === 'true' ||
+        Boolean(this.#findDeleteButton()),
       50,
       5000
     );
 
-    // Wait for and click the Delete button
     const deleteButton = await pollUntil(
       () => this.#findDeleteButton(),
       50,
@@ -355,18 +454,14 @@ class DeletionEngine {
     );
     deleteButton.click();
 
-    // Wait for confirmation dialog
     await pollUntil(
-      () => document.querySelector('[data-testid="confirm-delete-recall-file-button"]'),
+      () => this.#findConfirmDeleteButton(),
       50,
       15000
     );
 
-    // Wait for the confirm button to become enabled
     const enabledButton = await pollUntil(() => {
-      const btn = document.querySelector(
-        '[data-testid="confirm-delete-recall-file-button"]'
-      );
+      const btn = this.#findConfirmDeleteButton();
       if (!btn) return null;
 
       const disabled =
@@ -378,11 +473,9 @@ class DeletionEngine {
       return disabled ? null : btn;
     }, 50, DELAYS.DELETE_CONFIRM_TIMEOUT_MS);
 
-    // Reset capture timestamp and click confirm
     this.#captureStartedAt = Date.now();
     enabledButton.click();
 
-    // Wait for the captured delete request
     const template = await pollUntil(
       () => this.#chooseCapturedDeleteRequest(sourceFull, sourceRaw),
       50,
@@ -391,23 +484,31 @@ class DeletionEngine {
 
     this.#stopCapture();
 
+    const sanitizedHeaders = [];
+    for (const [name, value] of template.headers || []) {
+      if (String(name).toLowerCase() === 'authorization') {
+        this.#calibratedAuthHeader = String(value);
+      } else {
+        sanitizedHeaders.push([name, value]);
+      }
+    }
+
     const templateData = {
       template: {
         url: template.url,
         method: template.method,
-        headers: template.headers,
+        headers: sanitizedHeaders,
         body: template.body
       },
       sourceFull,
       sourceRaw
     };
 
-    await storageService.set(TEMPLATE_KEY, templateData);
+    this.#writeSessionJson(TEMPLATE_SESSION_KEY, templateData);
 
-    // Wait for dialog to close
     try {
       await pollUntil(
-        () => !document.querySelector('[data-testid="confirm-delete-recall-file-button"]'),
+        () => !this.#findConfirmDeleteButton(),
         50,
         DELAYS.DELETE_CONFIRM_TIMEOUT_MS
       );
@@ -452,6 +553,11 @@ class DeletionEngine {
       if (!blockedHeaders.has(String(name).toLowerCase())) {
         try { headers.set(name, value); } catch { /* browser-controlled header */ }
       }
+    }
+
+    const liveAuth = memoryStore.getHeaders().authorization || this.#calibratedAuthHeader;
+    if (liveAuth && !headers.has('authorization')) {
+      try { headers.set('authorization', liveAuth); } catch { /* ignore */ }
     }
 
     const url = this.#replaceEverywhere(template.url, sourceFull, sourceRaw, targetFull);
@@ -505,9 +611,11 @@ class DeletionEngine {
 
       let response;
       try {
+        await rateLimiter.throttle(controller.signal);
         response = await fetch(url, init);
       } catch (error) {
         this.#activeControllers.delete(controller);
+        if (this.#stopping || error?.name === 'AbortError') throw error;
         if (attempt >= TASK_LIMITS.MAX_RETRIES_PER_TASK) throw error;
         await sleep(this.#retryDelay(attempt));
         continue;
@@ -516,6 +624,7 @@ class DeletionEngine {
       this.#activeControllers.delete(controller);
 
       if (response.ok) {
+        rateLimiter.registerSuccess();
         return { complete: true, deleted: true };
       }
 
@@ -524,6 +633,7 @@ class DeletionEngine {
       }
 
       if (response.status === 429 || response.status >= 500) {
+        if (response.status === 429) rateLimiter.registerRateLimitError();
         if (attempt >= TASK_LIMITS.MAX_RETRIES_PER_TASK) {
           throw new Error(`Request failed with ${response.status}.`);
         }
@@ -559,6 +669,11 @@ class DeletionEngine {
     let expiredTemplate = false;
     const totalDeleted = (await storageService.get(STORAGE_KEYS.TOTAL_DELETED_COUNT)) || 0;
 
+    stateStore.setState({
+      currentBatchTotal: tokens.length,
+      currentBatchProcessed: 0
+    });
+
     const worker = async () => {
       while (!this.#stopping && this.#isLibraryPage()) {
         const index = nextIndex++;
@@ -575,6 +690,7 @@ class DeletionEngine {
           logger.warn(`Failed to delete token: ${token}`, error);
         }
 
+        stateStore.setState({ currentBatchProcessed: completed + failed });
         this.#emitStatus(
           `Current chunk: ${completed + failed}/${tokens.length} processed. ` +
           `${totalDeleted + deleted} deleted in total.`
@@ -590,23 +706,242 @@ class DeletionEngine {
 
   // ─── Lifecycle ──────────────────────────────────────────────────
 
+  async #fetchLibraryNodesDirect(token) {
+    const headers = { Authorization: `Bearer ${token}`, Accept: 'application/json' };
+    const collected = [];
+    const seen = new Set();
+    let cursor = null;
+    let offset = 0;
+
+    for (let page = 0; page < 200; page++) {
+      if (this.#stopping) break;
+      const url = new URL('https://chatgpt.com/backend-api/files/library/nodes');
+      url.searchParams.set('limit', '100');
+      if (cursor) url.searchParams.set('cursor', cursor);
+      else if (offset > 0) url.searchParams.set('offset', String(offset));
+
+      const res = await fetch(url.toString(), { headers, credentials: 'include', cache: 'no-store' });
+      if (!res.ok) {
+        return page === 0 ? { supported: false, status: res.status, ids: [] } : { supported: true, status: 200, ids: collected };
+      }
+
+      const data = await res.json();
+      const rawList = Array.isArray(data?.items)
+        ? data.items
+        : Array.isArray(data?.nodes)
+          ? data.nodes
+          : Array.isArray(data)
+            ? data
+            : null;
+
+      if (!rawList) return { supported: false, status: 200, ids: [] };
+
+      let addedThisPage = 0;
+      for (const item of rawList) {
+        if (!item || typeof item !== 'object') continue;
+        const kind = String(item.type || item.kind || item.node_type || '').toLowerCase();
+        if (kind === 'folder' || kind === 'directory') continue;
+        const id = item.id || item.file_id || item.node_id;
+        if (typeof id === 'string' && id && !seen.has(id)) {
+          seen.add(id);
+          collected.push(id);
+          addedThisPage++;
+        }
+      }
+
+      this.#emitStatus(`API scan: ${collected.length} files found...`);
+
+      const nextCursor = data?.cursor || data?.next_cursor || null;
+      if (nextCursor && nextCursor !== cursor) {
+        cursor = nextCursor;
+      } else if (Array.isArray(data?.nodes) && addedThisPage === 100) {
+        offset += rawList.length;
+      } else {
+        break;
+      }
+    }
+
+    return { supported: true, status: 200, ids: collected };
+  }
+
+  async #deleteViaDirectApi(fileId, token, useSoftDeleteBody) {
+    const url = `https://chatgpt.com/backend-api/files/library/files/${encodeURIComponent(fileId)}`;
+    for (let attempt = 0; attempt <= TASK_LIMITS.MAX_RETRIES_PER_TASK; attempt++) {
+      if (this.#stopping || !this.#isLibraryPage()) throw new Error('Stopped.');
+
+      const controller = new AbortController();
+      this.#activeControllers.add(controller);
+
+      const headers = { Authorization: `Bearer ${token}` };
+      const init = {
+        method: 'DELETE',
+        headers,
+        credentials: 'include',
+        cache: 'no-store',
+        signal: controller.signal
+      };
+      if (useSoftDeleteBody) {
+        headers['Content-Type'] = 'application/json';
+        init.body = JSON.stringify({ soft_delete: true });
+      }
+
+      let response;
+      try {
+        await rateLimiter.throttle(controller.signal);
+        response = await fetch(url, init);
+      } catch (error) {
+        this.#activeControllers.delete(controller);
+        if (this.#stopping || error?.name === 'AbortError') throw error;
+        if (attempt >= TASK_LIMITS.MAX_RETRIES_PER_TASK) throw error;
+        await sleep(this.#retryDelay(attempt));
+        continue;
+      }
+
+      this.#activeControllers.delete(controller);
+
+      if (response.ok) {
+        rateLimiter.registerSuccess();
+        return { complete: true, deleted: true, status: response.status };
+      }
+      if (response.status === 404 || response.status === 409) {
+        return { complete: true, deleted: false, status: response.status };
+      }
+      if (response.status === 429 || response.status >= 500) {
+        if (response.status === 429) rateLimiter.registerRateLimitError();
+        if (attempt >= TASK_LIMITS.MAX_RETRIES_PER_TASK) {
+          return { complete: false, deleted: false, status: response.status };
+        }
+        await sleep(this.#retryDelay(attempt, response));
+        continue;
+      }
+      return { complete: false, deleted: false, status: response.status };
+    }
+    return { complete: false, deleted: false, status: 0 };
+  }
+
+  async #tryDirectApiClean() {
+    const token = await this.#ensureAuthToken();
+    if (!token) return false;
+
+    this.#emitStatus('Checking direct Space/Library API...');
+    const scan = await this.#fetchLibraryNodesDirect(token);
+    if (!scan.supported) {
+      logger.info(`Direct API /files/library/nodes unavailable (HTTP ${scan.status}); falling back to DOM mode.`);
+      return false;
+    }
+
+    const ids = scan.ids;
+    if (ids.length === 0) {
+      if (this.#getVisibleTokens().length > 0 || this.#getRows().length > 0) {
+        logger.info('Direct API returned 0 items while DOM shows rows; falling back to DOM mode.');
+        return false;
+      }
+      this.#setAutoResume(false);
+      stateStore.setState({ executionState: EXECUTION_STATES.COMPLETED });
+      const totalDeleted = (await storageService.get(STORAGE_KEYS.TOTAL_DELETED_COUNT)) || 0;
+      this.#emitStatus(`Finished. ${totalDeleted.toLocaleString()} files deleted in total.`, 'success');
+      return true;
+    }
+
+    // Verify delete endpoint on the first file before fanning out workers.
+    let useSoftDeleteBody = true;
+    let firstRes = await this.#deleteViaDirectApi(ids[0], token, true);
+    if (!firstRes.complete && (firstRes.status === 400 || firstRes.status === 422)) {
+      useSoftDeleteBody = false;
+      firstRes = await this.#deleteViaDirectApi(ids[0], token, false);
+    }
+    if (!firstRes.complete) {
+      logger.warn(`Direct API DELETE failed on probe (HTTP ${firstRes.status}); falling back to DOM calibration.`);
+      return false;
+    }
+
+    let deleted = firstRes.deleted ? 1 : 0;
+    let completed = 1;
+    let failed = 0;
+
+    if (deleted > 0) {
+      const newTotal = await storageService.incrementTotalDeleted(1);
+      await storageService.set(STORAGE_KEYS.LAST_CLEANUP_TIMESTAMP, Date.now());
+      this.#runDeleted += 1;
+      stateStore.setState({ totalDeletedCount: newTotal });
+    }
+
+    const remaining = ids.slice(1);
+    const baseTotal = (await storageService.get(STORAGE_KEYS.TOTAL_DELETED_COUNT)) || 0;
+    stateStore.setState({ currentBatchTotal: ids.length, currentBatchProcessed: completed });
+
+    let nextIndex = 0;
+    let batchDeleted = 0;
+    const worker = async () => {
+      while (!this.#stopping && this.#isLibraryPage()) {
+        const idx = nextIndex++;
+        if (idx >= remaining.length) return;
+        try {
+          const res = await this.#deleteViaDirectApi(remaining[idx], token, useSoftDeleteBody);
+          if (res.complete) completed++;
+          else failed++;
+          if (res.deleted) {
+            deleted++;
+            batchDeleted++;
+          }
+        } catch (err) {
+          failed++;
+          logger.warn(`Direct delete failed for ${remaining[idx]}`, err);
+        }
+        stateStore.setState({ currentBatchProcessed: completed + failed });
+        this.#emitStatus(`API clean: ${completed + failed}/${ids.length} processed. ${baseTotal + batchDeleted} deleted.`);
+      }
+    };
+
+    const workerCount = Math.min(TASK_LIMITS.MAX_CONCURRENT_DELETIONS, remaining.length);
+    if (workerCount > 0) {
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    }
+
+    if (batchDeleted > 0) {
+      const newTotal = await storageService.incrementTotalDeleted(batchDeleted);
+      await storageService.set(STORAGE_KEYS.LAST_CLEANUP_TIMESTAMP, Date.now());
+      this.#runDeleted += batchDeleted;
+      stateStore.setState({ totalDeletedCount: newTotal });
+    }
+
+    this.#setAutoResume(false);
+    this.#writeSessionJson(TEMPLATE_SESSION_KEY, null);
+    stateStore.setState({
+      executionState: this.#stopping ? EXECUTION_STATES.CANCELLED : EXECUTION_STATES.COMPLETED
+    });
+    const finalTotal = (await storageService.get(STORAGE_KEYS.TOTAL_DELETED_COUNT)) || 0;
+    this.#emitStatus(
+      `Done via API: ${deleted} deleted (${failed} failed). Total: ${finalTotal.toLocaleString()}.`,
+      failed > 0 ? 'error' : 'success'
+    );
+    return true;
+  }
+
   /**
-   * Waits for the library content to be loaded and visible.
+   * Waits for Space/Library content to be loaded and visible.
    * @returns {Promise<boolean>}
    */
   async #waitForLibraryContent() {
-    await pollUntil(
-      () =>
-        this.#isLibraryPage() &&
-        document.querySelector('[data-testid="artifacts-surface-library-toolbar-controls"]'),
-      50,
-      30000
-    );
+    try {
+      await pollUntil(
+        () =>
+          this.#isLibraryPage() &&
+          (
+            document.querySelector('[data-testid="artifacts-surface-library-toolbar-controls"]') ||
+            this.#getVisibleTokens().length > 0 ||
+            this.#getRows().length > 0 ||
+            document.querySelector('main')
+          ),
+        100,
+        10000
+      );
+    } catch { /* continue to file check */ }
 
-    for (let attempt = 0; attempt < 20; attempt++) {
+    for (let attempt = 0; attempt < 12; attempt++) {
       if (this.#getVisibleTokens().length > 0) return true;
-      this.#emitStatus(`Waiting for Library files... ${attempt + 1}/20`);
-      await sleep(500);
+      this.#emitStatus(`Waiting for Space/Library files... ${attempt + 1}/12`);
+      await sleep(400);
     }
 
     return this.#getVisibleTokens().length > 0;
@@ -641,17 +976,25 @@ class DeletionEngine {
     stateStore.setState({ executionState: EXECUTION_STATES.RUNNING });
 
     try {
+      const handledByApi = await this.#tryDirectApiClean();
+      if (handledByApi) {
+        this.#cycleRunning = false;
+        return;
+      }
+
       await this.#waitForLibraryContent();
       await this.#switchToAll();
 
       const tokens = await this.#scanCurrentChunk();
 
       if (tokens.length === 0) {
+        this.#setAutoResume(false);
+        this.#writeSessionJson(TEMPLATE_SESSION_KEY, null);
         stateStore.setState({ executionState: EXECUTION_STATES.COMPLETED });
         const totalDeleted = (await storageService.get(STORAGE_KEYS.TOTAL_DELETED_COUNT)) || 0;
         this.#emitStatus(
-          `Finished. ${totalDeleted.toLocaleString()} files deleted in total.`,
-          'success'
+          `No files detected in DOM. Click Diag to inspect Space endpoints. Total: ${totalDeleted.toLocaleString()}.`,
+          'error'
         );
         this.#cycleRunning = false;
         return;
@@ -660,9 +1003,17 @@ class DeletionEngine {
       this.#emitStatus(`Found ${tokens.length} files in this chunk.`);
 
       // Load or calibrate the delete request template
-      let savedTemplate = await storageService.get(TEMPLATE_KEY);
+      let savedTemplate = this.#readSessionJson(TEMPLATE_SESSION_KEY);
       let calibrationToken = null;
       let calibrationDeleted = 0;
+
+      if (savedTemplate && !memoryStore.getAuthToken() && !this.#calibratedAuthHeader) {
+        try {
+          await pollUntil(() => memoryStore.getAuthToken(), 100, 5000);
+        } catch {
+          savedTemplate = null;
+        }
+      }
 
       if (!savedTemplate) {
         savedTemplate = await this.#calibrateDeleteRequest();
@@ -670,6 +1021,7 @@ class DeletionEngine {
         calibrationDeleted = 1;
 
         const newTotal = await storageService.incrementTotalDeleted(1);
+        await storageService.set(STORAGE_KEYS.LAST_CLEANUP_TIMESTAMP, Date.now());
         this.#runDeleted++;
         stateStore.setState({ totalDeletedCount: newTotal });
       }
@@ -690,23 +1042,28 @@ class DeletionEngine {
 
       // Clear expired template
       if (results.expiredTemplate) {
-        await storageService.set(TEMPLATE_KEY, null);
+        this.#writeSessionJson(TEMPLATE_SESSION_KEY, null);
+        this.#calibratedAuthHeader = null;
       }
 
       const cycleDeleted = calibrationDeleted + results.deleted;
       const madeProgress = cycleDeleted > 0 || results.completed > 0;
-      this.#noProgressCycles = madeProgress ? 0 : this.#noProgressCycles + 1;
+      const nextNoProgress = madeProgress ? 0 : this.#getNoProgressCount() + 1;
+      this.#setNoProgressCount(nextNoProgress);
 
       // Update persistent metrics
       if (results.deleted > 0) {
         const newTotal = await storageService.incrementTotalDeleted(results.deleted);
+        await storageService.set(STORAGE_KEYS.LAST_CLEANUP_TIMESTAMP, Date.now());
         this.#runDeleted += results.deleted;
         stateStore.setState({ totalDeletedCount: newTotal });
       }
       this.#cyclesCompleted++;
 
       // Check if we should stop due to no progress
-      if (this.#noProgressCycles >= TASK_LIMITS.MAX_NO_PROGRESS_CYCLES) {
+      if (nextNoProgress >= TASK_LIMITS.MAX_NO_PROGRESS_CYCLES) {
+        this.#setAutoResume(false);
+        this.#writeSessionJson(TEMPLATE_SESSION_KEY, null);
         stateStore.setState({ executionState: EXECUTION_STATES.COMPLETED });
         this.#emitStatus(
           `Stopped after ${TASK_LIMITS.MAX_NO_PROGRESS_CYCLES} cycles without progress. ` +
@@ -736,11 +1093,22 @@ class DeletionEngine {
       const message = error instanceof Error ? error.message : String(error);
 
       if (!this.#stopping && this.#isLibraryPage()) {
-        this.#emitStatus(`Cycle error: ${message} Reloading and retrying...`, 'error');
-        await storageService.set(TEMPLATE_KEY, null);
-        await sleep(1500);
-        location.reload();
+        const nextNoProgress = this.#getNoProgressCount() + 1;
+        this.#setNoProgressCount(nextNoProgress);
+        this.#writeSessionJson(TEMPLATE_SESSION_KEY, null);
+        this.#calibratedAuthHeader = null;
+
+        if (nextNoProgress >= TASK_LIMITS.MAX_NO_PROGRESS_CYCLES) {
+          this.#setAutoResume(false);
+          this.#emitStatus(`Stopped after repeated errors: ${message}`, 'error');
+          stateStore.setState({ executionState: EXECUTION_STATES.ERROR });
+        } else {
+          this.#emitStatus(`Cycle error: ${message} Reloading and retrying...`, 'error');
+          await sleep(1500);
+          location.reload();
+        }
       } else {
+        this.#setAutoResume(false);
         this.#emitStatus(`Stopped: ${message}`, 'error');
         stateStore.setState({ executionState: EXECUTION_STATES.CANCELLED });
       }
@@ -772,14 +1140,24 @@ class DeletionEngine {
     this.#stopping = false;
     this.#runDeleted = 0;
     this.#cyclesCompleted = 0;
-    this.#noProgressCycles = 0;
+    this.#setNoProgressCount(0);
     this.#startedAt = Date.now();
+    this.#calibratedAuthHeader = null;
 
-    // Clear any stale template
-    await storageService.set(TEMPLATE_KEY, null);
+    this.#writeSessionJson(TEMPLATE_SESSION_KEY, null);
+    this.#setAutoResume(true);
 
     this.#emitStatus('Starting...');
     this.#runOneCycle();
+  }
+
+  /**
+   * Automatically resumes cleaning after a cycle reload if this tab was mid-run.
+   */
+  maybeAutoResume() {
+    if (this.#isAutoResumeActive() && this.#isLibraryPage()) {
+      this.resumeAfterReload();
+    }
   }
 
   /**
@@ -796,20 +1174,33 @@ class DeletionEngine {
 
   /** Pauses active cleaning process */
   pauseCleaning() {
-    // The current approach uses page reloads between cycles,
-    // so pause is implemented as a stop that can be resumed
-    this.cancelCleaning();
+    this.#stopping = true;
+    this.#setAutoResume(false);
+
+    for (const controller of this.#activeControllers) {
+      try { controller.abort(); } catch { /* ignore */ }
+    }
+    this.#activeControllers.clear();
+    this.#stopCapture();
+    this.#cycleRunning = false;
+
+    stateStore.setState({ executionState: EXECUTION_STATES.PAUSED });
+    this.#emitStatus('Paused. Press Resume to continue.');
   }
 
   /** Resumes paused cleaning process */
   resumeCleaning() {
     this.#stopping = false;
+    this.#setAutoResume(true);
     this.#runOneCycle();
   }
 
   /** Cancels and stops active cleaning process */
   cancelCleaning() {
     this.#stopping = true;
+    this.#setAutoResume(false);
+    this.#writeSessionJson(TEMPLATE_SESSION_KEY, null);
+    this.#calibratedAuthHeader = null;
 
     for (const controller of this.#activeControllers) {
       try { controller.abort(); } catch { /* ignore */ }
@@ -828,6 +1219,77 @@ class DeletionEngine {
     }
 
     this.#cycleRunning = false;
+  }
+
+  /**
+   * Runs read-only diagnostics on the current Space/Library page and copies safe JSON to clipboard.
+   */
+  async runDiagnostics() {
+    const token = await this.#ensureAuthToken();
+    const apiProbes = {};
+    const probeUrls = [
+      '/backend-api/files/library/nodes?limit=5',
+      '/backend-api/files?limit=5',
+      '/backend-api/my_files?limit=5'
+    ];
+
+    if (token) {
+      for (const pathUrl of probeUrls) {
+        try {
+          const res = await fetch(`https://chatgpt.com${pathUrl}`, {
+            headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+            credentials: 'include',
+            cache: 'no-store'
+          });
+          let keys = [];
+          let sampleItemKeys = [];
+          if (res.ok) {
+            try {
+              const json = await res.json();
+              keys = json && typeof json === 'object' ? Object.keys(json).slice(0, 10) : [];
+              const arr = json?.items || json?.nodes || json?.data || (Array.isArray(json) ? json : null);
+              if (Array.isArray(arr) && arr[0] && typeof arr[0] === 'object') {
+                sampleItemKeys = Object.keys(arr[0]).slice(0, 12);
+              }
+            } catch { /* non-JSON */ }
+          }
+          apiProbes[pathUrl] = { status: res.status, keys, sampleItemKeys };
+        } catch (err) {
+          apiProbes[pathUrl] = { error: String(err) };
+        }
+      }
+    }
+
+    const mainRoot = document.querySelector('main') || document.body;
+    const testIds = [...new Set(
+      [...mainRoot.querySelectorAll('[data-testid]')]
+        .map(el => el.getAttribute('data-testid'))
+        .filter(Boolean)
+    )].slice(0, 35);
+
+    const report = {
+      pathname: location.pathname,
+      hasAuthToken: Boolean(token),
+      visibleLibfileTokens: this.#getVisibleTokens().length,
+      visibleRows: this.#getRows().length,
+      checkboxesInMain: mainRoot.querySelectorAll('[role="checkbox"], input[type="checkbox"]').length,
+      apiProbes,
+      observedBackendApis: [...this.#observedEndpoints].slice(0, 25),
+      sampleTestIds: testIds
+    };
+
+    const jsonText = JSON.stringify(report, null, 2);
+    logger.info(`Diag: path=${report.pathname} auth=${report.hasAuthToken} tokens=${report.visibleLibfileTokens} rows=${report.visibleRows} probes=${JSON.stringify(apiProbes)}`);
+    logger.info(`Observed APIs: ${report.observedBackendApis.join(' | ') || 'none yet (scroll/refresh)'}`);
+
+    try {
+      await navigator.clipboard.writeText(jsonText);
+      this.#emitStatus('Diagnostics copied to clipboard.', 'success');
+    } catch {
+      console.info('[VaultClean:Diag]', jsonText);
+      this.#emitStatus('Diagnostics logged to Console (F12).', 'normal');
+    }
+    return report;
   }
 
   /**

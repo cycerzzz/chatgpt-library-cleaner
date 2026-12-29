@@ -15,6 +15,35 @@ import { MESSAGE_ACTIONS, MESSAGE_DIRECTIONS } from '../src/core/message-types.j
 
   // Active session nonce to receive from ISOLATED world
   let activeSessionNonce = null;
+  let pendingAuthHeaders = null;
+  const observedApiEndpoints = new Set();
+
+  function recordBackendEndpoint(method, rawUrl, status) {
+    try {
+      if (!rawUrl || !String(rawUrl).includes('/backend-api/')) return;
+      const parsed = new URL(String(rawUrl), 'https://chatgpt.com');
+      const entry = `${method} ${parsed.pathname} (${status})`;
+      if (observedApiEndpoints.has(entry)) return;
+      if (observedApiEndpoints.size >= 40) return;
+      observedApiEndpoints.add(entry);
+      if (activeSessionNonce) {
+        postToIsolated(MESSAGE_ACTIONS.API_URL_OBSERVED, { endpoint: entry });
+      }
+    } catch { /* ignore malformed URL */ }
+  }
+
+  function captureAuthHeaders(rawHeaders) {
+    try {
+      if (!rawHeaders) return;
+      const normalized = normalizeHeaders(rawHeaders);
+      if (normalized[AUTHORIZATION_HEADER_KEY]) {
+        pendingAuthHeaders = normalized;
+        if (activeSessionNonce) {
+          postToIsolated(MESSAGE_ACTIONS.AUTH_HEADERS_CAPTURED, { headers: normalized });
+        }
+      }
+    } catch { /* ignore auth interception errors */ }
+  }
 
   // Network capture state
   let captureActive = false;
@@ -130,7 +159,13 @@ import { MESSAGE_ACTIONS, MESSAGE_DIRECTIONS } from '../src/core/message-types.j
         payload: {}
       }, 'https://chatgpt.com');
 
-      // Sync initial route state
+      // Sync initial route state and any auth headers captured before handshake
+      if (pendingAuthHeaders) {
+        postToIsolated(MESSAGE_ACTIONS.AUTH_HEADERS_CAPTURED, { headers: pendingAuthHeaders });
+      }
+      for (const endpoint of observedApiEndpoints) {
+        postToIsolated(MESSAGE_ACTIONS.API_URL_OBSERVED, { endpoint });
+      }
       notifyRoute();
     }
 
@@ -174,21 +209,14 @@ import { MESSAGE_ACTIONS, MESSAGE_DIRECTIONS } from '../src/core/message-types.j
         bodyPromise = Promise.resolve('');
       }
 
-      // Emit auth headers if present
-      try {
-        if (init && init.headers && activeSessionNonce) {
-          const normalized = normalizeHeaders(init.headers);
-          if (normalized[AUTHORIZATION_HEADER_KEY]) {
-            postToIsolated(MESSAGE_ACTIONS.AUTH_HEADERS_CAPTURED, { headers: normalized });
-          }
-        }
-      } catch { /* ignore auth interception errors */ }
+      captureAuthHeaders(init?.headers || input?.headers);
 
       const startedAt = Date.now();
       const responsePromise = originalFetch.apply(this, arguments);
 
       Promise.resolve(responsePromise).then(
         async (response) => {
+          recordBackendEndpoint(method, url, response.status);
           emitRequest({
             transport: 'fetch',
             url,
@@ -238,6 +266,9 @@ import { MESSAGE_ACTIONS, MESSAGE_DIRECTIONS } from '../src/core/message-types.j
     XHR.prototype.setRequestHeader = function vaultCleanSetHeader(name, value) {
       this.__vcHeaders ||= [];
       this.__vcHeaders.push([String(name), String(value)]);
+      if (String(name).toLowerCase() === AUTHORIZATION_HEADER_KEY) {
+        captureAuthHeaders(this.__vcHeaders);
+      }
       return originalSetRequestHeader.call(this, name, value);
     };
 

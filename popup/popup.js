@@ -27,9 +27,10 @@ document.addEventListener('DOMContentLoaded', () => {
     const tab = tabs[0];
     if (!tab) return;
 
-    if (tab.url && tab.url.includes('chatgpt.com/library')) {
+    const isSupportedRoute = /^https:\/\/chatgpt\.com\/(?:(?:gpts\/)?library|space)(?:\/|$)/i.test(tab.url || '');
+    if (isSupportedRoute) {
       connectionDot.classList.add('active');
-      connectionText.innerText = 'Connected to Library';
+      connectionText.innerText = 'Connected to Space / Library';
       connectionSubtext.innerText = tab.url;
 
       // Ping content script
@@ -55,7 +56,7 @@ document.addEventListener('DOMContentLoaded', () => {
     } else {
       connectionDot.classList.remove('active');
       connectionText.innerText = 'Disconnected';
-      connectionSubtext.innerText = 'Please open ChatGPT Library';
+      connectionSubtext.innerText = 'Open chatgpt.com/space or /library';
       
       healthCs.className = 'health-val err';
       healthCs.innerText = 'Not active here';
@@ -66,7 +67,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Buttons
   btnOpen.addEventListener('click', () => {
-    chrome.tabs.create({ url: 'https://chatgpt.com/library' });
+    chrome.tabs.create({ url: 'https://chatgpt.com/space' });
   });
 
   btnReset.addEventListener('click', () => {
@@ -82,7 +83,7 @@ document.addEventListener('DOMContentLoaded', () => {
 // Helper: Animate number counting
 function animateValue(obj, start, end, duration) {
   if (start === end) {
-    obj.innerHTML = end;
+    obj.textContent = String(end);
     return;
   }
   let startTimestamp = null;
@@ -90,11 +91,11 @@ function animateValue(obj, start, end, duration) {
     if (!startTimestamp) startTimestamp = timestamp;
     const progress = Math.min((timestamp - startTimestamp) / duration, 1);
     const easeOutQuart = 1 - Math.pow(1 - progress, 4);
-    obj.innerHTML = Math.floor(easeOutQuart * (end - start) + start);
+    obj.textContent = String(Math.floor(easeOutQuart * (end - start) + start));
     if (progress < 1) {
       window.requestAnimationFrame(step);
     } else {
-      obj.innerHTML = end;
+      obj.textContent = String(end);
     }
   };
   window.requestAnimationFrame(step);

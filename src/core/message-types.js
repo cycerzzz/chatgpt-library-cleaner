@@ -39,7 +39,9 @@ export const MESSAGE_ACTIONS = Object.freeze({
   /** MAIN world confirms capture is ready */
   CAPTURE_READY: 'CAPTURE_READY',
   /** MAIN world emits captured network request data */
-  NETWORK_REQUEST_CAPTURED: 'NETWORK_REQUEST_CAPTURED'
+  NETWORK_REQUEST_CAPTURED: 'NETWORK_REQUEST_CAPTURED',
+  /** MAIN world emits observed backend-api method and pathname (no headers/body) */
+  API_URL_OBSERVED: 'API_URL_OBSERVED'
 });
 
 /**

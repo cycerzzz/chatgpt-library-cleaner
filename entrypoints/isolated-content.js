@@ -33,36 +33,29 @@ import { logger } from '../src/core/logger.js';
       if (payload && payload.headers) {
         memoryStore.setAuthHeaders(payload.headers);
       }
+    } else if (envelope.action === MESSAGE_ACTIONS.API_URL_OBSERVED) {
+      const payload = /** @type {{ endpoint?: string }} */ (envelope.payload);
+      if (payload && payload.endpoint) {
+        deletionEngine.recordObservedEndpoint(payload.endpoint);
+      }
     }
   });
 
-  // 3. Send initial ping to MAIN world to establish handshake
-  window.postMessage({
-    direction: MESSAGE_DIRECTIONS.ISOLATED_TO_MAIN,
-    action: MESSAGE_ACTIONS.BRIDGE_PING,
-    nonce: secureBridge.getSessionNonce(),
-    timestamp: Date.now(),
-    payload: {}
-  }, 'https://chatgpt.com');
+  async function hydrateAuthFromSession() {
+    if (memoryStore.getAuthToken()) return;
+    try {
+      const res = await fetch('https://chatgpt.com/api/auth/session', {
+        credentials: 'include',
+        cache: 'no-store'
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data && typeof data.accessToken === 'string' && data.accessToken.length >= 20) {
+        memoryStore.setAuthHeaders({ authorization: `Bearer ${data.accessToken}` });
+      }
+    } catch { /* fallback to intercepted headers */ }
+  }
 
-  // 4. Initialize core subsystems
-  uiManager.initialize();
-  lifecycleManager.initialize();
-
-  // 5. Start observers
-  routeObserver.startObserving();
-  domObserver.startObserving();
-
-  // 6. Load persisted total deleted count
-  storageService.get('vault_clean_total_deleted_count').then((total) => {
-    if (typeof total === 'number' && total > 0) {
-      stateStore.setState({ totalDeletedCount: total });
-    }
-  }).catch(() => {});
-
-  logger.info('Vault Clean initialization complete.');
-
-  // 7. Listen for status queries from the popup dashboard
   if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
     chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if (message && message.type === 'VAULT_CLEAN_POPUP_STATUS_REQUEST') {
@@ -73,7 +66,39 @@ import { logger } from '../src/core/logger.js';
           route: window.location.pathname
         });
       }
-      return false; // synchronous response
+      return false;
     });
+  }
+
+  storageService.get('vault_clean_total_deleted_count').then((total) => {
+    if (typeof total === 'number' && total > 0) {
+      stateStore.setState({ totalDeletedCount: total });
+    }
+  }).catch(() => {});
+
+  // Content script runs at document_start, so DOM mounting must wait for document.body.
+  const mountWhenBodyReady = () => {
+    uiManager.initialize();
+    lifecycleManager.initialize();
+    routeObserver.startObserving();
+    domObserver.startObserving();
+
+    window.postMessage({
+      direction: MESSAGE_DIRECTIONS.ISOLATED_TO_MAIN,
+      action: MESSAGE_ACTIONS.BRIDGE_PING,
+      nonce: secureBridge.getSessionNonce(),
+      timestamp: Date.now(),
+      payload: {}
+    }, 'https://chatgpt.com');
+
+    hydrateAuthFromSession();
+    deletionEngine.maybeAutoResume();
+    logger.info('Vault Clean initialization complete.');
+  };
+
+  if (document.body) {
+    mountWhenBodyReady();
+  } else {
+    document.addEventListener('DOMContentLoaded', mountWhenBodyReady, { once: true });
   }
 })();
